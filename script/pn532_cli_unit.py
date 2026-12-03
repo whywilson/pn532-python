@@ -1201,9 +1201,11 @@ class HWWakeUp(DeviceRequiredUnit):
 class HWConnect(BaseCLIUnit):
     def args_parser(self) -> ArgumentParserNoExit:
         parser = ArgumentParserNoExit()
-        parser.description = "Connect to pn532 by serial port, TCP or UDP"
-        parser.add_argument("-p", "--port", type=str, required=False, 
-                          help="Connection string: /dev/ttyUSB0, COM3, tcp:192.168.1.100:1234, udp:192.168.1.100:2345")
+        parser.description = "Connect to pn532 by serial port, TCP, UDP or PC/SC"
+        parser.add_argument("-p", "--port", type=str, required=False,
+                          help="Connection string: /dev/ttyUSB0, COM3, tcp:192.168.1.100:1234, "
+                               "udp:192.168.1.100:2345, pcsc: (auto-pick a PC/SC reader) or "
+                               "pcsc:<reader name substring> (e.g. pcsc:ACR122U)")
         return parser
 
     def on_exec(self, args: argparse.Namespace):
@@ -1257,13 +1259,18 @@ class HWConnect(BaseCLIUnit):
                     print("  hw connect -p COM3               # Windows serial connection")
                     print("  hw connect -p tcp:192.168.1.100:1234  # TCP connection")
                     print("  hw connect -p udp:192.168.1.100:2345  # UDP connection")
+                    print("  hw connect -p pcsc:                   # PC/SC, auto-pick a reader")
+                    print("  hw connect -p pcsc:ACR122U            # PC/SC, match reader by name")
                     return
                 # print connecting to device name
-            
+
             if args.port.startswith('tcp:'):
                 print(f"Connecting to device via TCP: {args.port[4:]}")
             elif args.port.startswith('udp:'):
                 print(f"Connecting to device via UDP: {args.port[4:]}")
+            elif args.port.startswith('pcsc:') or args.port == 'pcsc':
+                reader_hint = args.port[5:] if args.port.startswith('pcsc:') else ''
+                print(f"Connecting to device via PC/SC: {reader_hint or '(auto-detect)'}")
             else:
                 print(f"Connecting to device on serial port: {args.port}")
                 

@@ -13,6 +13,11 @@ cd script
 pip install -r requirements.txt
 ```
 
+PC/SC support uses `pyscard`, included in the requirements. On Debian/Ubuntu,
+install `swig`, `libpcsclite-dev` and `pcscd` before installing the Python
+requirements, and ensure the PC/SC service is running. Use the same Python
+environment to install dependencies and launch the CLI.
+
 ## Usage
 Run the main script with the following command:
 ```bash
@@ -29,6 +34,24 @@ pn532_cli_main.exe --debug
 # Linux or MacOS executable in Terminal
 ./pn532_cli_main --debug
 ```
+
+### PC/SC readers
+
+With compatible reader firmware, such as Phreakbyte's Chameleon Ultra firmware
+built with `STANDALONE_ACR122U=1` and running in ACR122U standalone mode, connect
+from the CLI using:
+
+```text
+hw connect -p pcsc:ChameleonUltra
+hw version
+hf 14a scan
+```
+
+`pcsc:<name>` matches a reader name without case sensitivity. `pcsc:` selects
+an ACR122U reader if present, otherwise the first PC/SC reader. On macOS the
+Chameleon reader name may contain `ChameleonUltra` rather than `ACR122U`.
+Keep a test card on the reader when connecting. Supported commands depend on
+the reader firmware; this interface does not provide full PN532 compatibility.
 
 ## Features
 ### PN532
