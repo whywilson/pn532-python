@@ -302,17 +302,144 @@ class UDPCommunication(CommunicationInterface):
             return f"UDP: {local[0]}:{local[1]} -> {self.server_address[0]}:{self.server_address[1]}"
         return "UDP: Not connected"
 
+class PCSCCommunication(CommunicationInterface):
+    """PC/SC communication implementation.
+
+    Talks to a PC/SC CCID reader (e.g. the ChameleonUltra's ACR122U
+    emulation) instead of a real UART. pn532_com.py only knows how to
+    build/parse real PN532 UART frames (00 00 FF LEN LCS <D4 payload> DCS
+    00, plus a literal ACK frame), so this class fakes that framing at the
+    transport layer: write() strips the preamble/LEN/LCS/DCS off an
+    outgoing frame, sends the bare D4 payload as a PC/SC Direct Transmit
+    pseudo-APDU (FF 00 00 00 Lc <payload>), and read() re-wraps whatever
+    bare D5 payload comes back into a synthetic UART frame. No change to
+    pn532_com.py's own framing/parsing is needed.
+
+    A command the reader's PN532 passthrough doesn't implement comes back
+    as a bare SW (no D5 TFI byte, no payload) rather than a parseable
+    response; that's treated the same as a real PN532 just not answering
+    an unrecognized command -- nothing is queued, and the caller sees a
+    timeout, not a crash.
+    """
+
+    def __init__(self):
+        self.connection = None
+        self._pending = bytearray()
+
+    def is_open(self) -> bool:
+        return self.connection is not None
+
+    def open(self, address: str) -> bool:
+        try:
+            from smartcard.System import readers
+            from smartcard.Exceptions import NoCardException, CardConnectionException
+        except ImportError:
+            print("PC/SC needs the 'pyscard' package: pip install pyscard")
+            return False
+        try:
+            all_readers = readers()
+            if not all_readers:
+                print("PC/SC connection failed: no readers found")
+                return False
+            chosen = None
+            if address:
+                for r in all_readers:
+                    if address.lower() in str(r).lower():
+                        chosen = r
+                        break
+                if chosen is None:
+                    print(f"PC/SC connection failed: no reader matching '{address}'")
+                    print("Available readers: " + ", ".join(str(r) for r in all_readers))
+                    return False
+            else:
+                for r in all_readers:
+                    if "acr122u" in str(r).lower():
+                        chosen = r
+                        break
+                chosen = chosen or all_readers[0]
+            self.connection = chosen.createConnection()
+            self.connection.connect()
+            return True
+        except Exception as e:
+            print(f"PC/SC connection failed: {e}")
+            return False
+
+    def close(self) -> None:
+        if self.connection:
+            try:
+                self.connection.disconnect()
+            except Exception:
+                pass
+            self.connection = None
+        self._pending.clear()
+
+    def write(self, data: bytes) -> int:
+        if self.connection is None:
+            return 0
+        # Raw wakeup/preamble bytes (e.g. set_normal_mode()'s leading
+        # 0x55 sequence) and bare ACK frames have no PC/SC equivalent --
+        # there's no physical UART to wake up. Only a real D4 command
+        # frame gets sent on.
+        if len(data) < 7 or data[0:3] != b"\x00\x00\xff":
+            return len(data)
+        length = data[3]
+        lcs = data[4]
+        if ((length + lcs) & 0xFF) != 0 or len(data) < 5 + length + 2:
+            return len(data)
+        payload = data[5:5 + length]  # TFI (D4) + cmd + params
+        if not payload or payload[0] != 0xD4:
+            return len(data)
+        apdu = [0xFF, 0x00, 0x00, 0x00, len(payload)] + list(payload)
+        try:
+            resp, sw1, sw2 = self.connection.transmit(apdu)
+        except Exception as e:
+            print(f"PC/SC transmit failed: {e}")
+            return len(data)
+        if sw1 != 0x90 or sw2 != 0x00 or not resp or resp[0] != 0xD5:
+            # Unimplemented/unsupported command on the reader's PN532
+            # passthrough -- nothing to deliver, let it time out like a
+            # real PN532 ignoring a command it doesn't know.
+            return len(data)
+        resp_bytes = bytes(resp)
+        rlen = len(resp_bytes)
+        rlcs = (0x100 - rlen) & 0xFF
+        rdcs = (0x100 - sum(resp_bytes)) & 0xFF
+        frame = bytes([0x00, 0x00, 0xFF, rlen, rlcs]) + resp_bytes + bytes([rdcs, 0x00])
+        self._pending.extend(frame)
+        return len(data)
+
+    def read(self, size: int = 1) -> bytes:
+        if not self._pending:
+            return b''
+        n = min(size, len(self._pending))
+        out = bytes(self._pending[:n])
+        del self._pending[:n]
+        return out
+
+    def set_timeout(self, timeout: float) -> None:
+        pass  # transmit() is synchronous; nothing to configure
+
+    def get_connection_info(self) -> str:
+        if self.connection is not None:
+            try:
+                return f"PC/SC: {self.connection.getReader()}"
+            except Exception:
+                return "PC/SC: Connected"
+        return "PC/SC: Not connected"
+
+
 class CommunicationFactory:
     """Communication interface factory class"""
-    
+
     @staticmethod
     def create_communication(address: str) -> CommunicationInterface:
         """
         Create corresponding communication interface according to address format
-        
+
         Supported formats:
         - tcp:192.168.1.100:1234 - TCP connection
         - udp:192.168.1.100:2345 - UDP connection
+        - pcsc: or pcsc:<reader name substring> - PC/SC connection
         - /dev/ttyUSB0 or COM3 - Serial connection
         """
         if address.startswith('tcp:'):
@@ -321,10 +448,12 @@ class CommunicationFactory:
         elif address.startswith('udp:'):
             udp_address = address[4:]  # Remove 'udp:' prefix
             return UDPCommunication()
+        elif address.startswith('pcsc:') or address == 'pcsc':
+            return PCSCCommunication()
         else:
             # Default to serial connection
             return SerialCommunication()
-    
+
     @staticmethod
     def parse_address(address: str) -> tuple[str, str]:
         """
@@ -334,5 +463,7 @@ class CommunicationFactory:
             return 'tcp', address[4:]
         elif address.startswith('udp:'):
             return 'udp', address[4:]
+        elif address.startswith('pcsc:') or address == 'pcsc':
+            return 'pcsc', address[5:] if address.startswith('pcsc:') else ''
         else:
             return 'serial', address
